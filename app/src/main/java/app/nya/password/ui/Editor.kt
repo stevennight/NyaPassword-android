@@ -5,6 +5,8 @@ import android.provider.OpenableColumns
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,12 +16,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -45,6 +49,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -55,13 +60,25 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.nya.password.MainActivity
+import app.nya.password.core.CONCEALED_MULTILINE
+import app.nya.password.core.FIELD_KINDS
 import app.nya.password.core.ItemDoc
+import app.nya.password.core.MAX_INLINE_TEXT_FILE_BYTES
 import app.nya.password.core.PlainJson
 import app.nya.password.core.Reprompt
+import app.nya.password.core.TextFileDecode
+import app.nya.password.core.countLines
+import app.nya.password.core.decodeTextFile
 import app.nya.password.core.errorText
+import app.nya.password.core.hasMultipleLines
+import app.nya.password.core.isMultilineField
+import app.nya.password.core.shouldAdoptFileNameAsLabel
+import app.nya.password.core.uiKindOf
+import app.nya.password.core.utf8ByteLength
 import app.nya.password.ffi.fieldPresets
 import app.nya.password.ffi.newShortId
 import app.nya.password.vault
+import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -70,10 +87,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
-private val KINDS = listOf(
-    "text" to "文本", "concealed" to "密文", "multiline" to "多行文本", "pin" to "数字密码（PIN）", "totp" to "一次性密码（TOTP）",
-    "email" to "邮箱", "phone" to "电话", "url" to "网址", "date" to "日期", "month_year" to "年月", "number" to "数字", "boolean" to "是 / 否",
-)
 private val MATCHES = listOf("domain" to "域名", "host" to "主机", "starts_with" to "前缀", "exact" to "完全一致", "regex" to "正则", "never" to "从不填写")
 private val ADDRESS_PARTS = listOf("province" to "省", "city" to "市", "district" to "区", "street" to "详细地址", "postal_code" to "邮编", "country" to "国家")
 private const val MAX_ATTACHMENT = 100L * 1024 * 1024
@@ -95,6 +108,8 @@ fun EditorScreen(activity: MainActivity, vaultId: String, itemId: String?, templ
     var addMenu by remember { mutableStateOf(false) }
     var discard by remember { mutableStateOf(false) }
     var removeAsk by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var importFor by remember { mutableStateOf<String?>(null) }
+    var replaceAsk by remember { mutableStateOf<Triple<String, String, String>?>(null) }
     val reveal = remember { mutableStateMapOf<String, Boolean>() }
     var savedId by remember { mutableStateOf(itemId) }
     /** The saved item asks for verification ("使用前需要验证"); editing shows its secrets. */
@@ -144,6 +159,67 @@ fun EditorScreen(activity: MainActivity, vaultId: String, itemId: String?, templ
             null
         } finally {
             busy = false
+        }
+    }
+
+    fun applyImportedText(fid: String, fileName: String, text: String) {
+        edit { d ->
+            var next = d.withFieldValue(fid, text)
+            val curLabel = d.field(fid)?.let { ItemDoc.text(it, "label") } ?: ""
+            if (shouldAdoptFileNameAsLabel(curLabel)) next = next.withFieldLabel(fid, fileName)
+            next
+        }
+        v.say("已导入 $fileName（${countLines(text)} 行 · ${bytes(utf8ByteLength(text))}）")
+    }
+
+    val pickFieldFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        val fid = importFor
+        importFor = null
+        if (uri == null || fid == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            try {
+                val (name, size) = withContext(Dispatchers.IO) {
+                    context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val n = c.getColumnIndex(OpenableColumns.DISPLAY_NAME).takeIf { it >= 0 }?.let { c.getString(it) } ?: "secret.txt"
+                            val s = c.getColumnIndex(OpenableColumns.SIZE).takeIf { it >= 0 }?.let { c.getLong(it) } ?: 0L
+                            n to s
+                        } else {
+                            "secret.txt" to 0L
+                        }
+                    } ?: ("secret.txt" to 0L)
+                }
+                if (size > MAX_INLINE_TEXT_FILE_BYTES) return@launch v.say("文件超过 256 KB，建议作为附件添加")
+                val data = withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        val out = ByteArrayOutputStream()
+                        val buf = ByteArray(8192)
+                        val limit = MAX_INLINE_TEXT_FILE_BYTES + 1
+                        while (out.size() < limit) {
+                            val n = stream.read(buf, 0, minOf(buf.size, limit - out.size()))
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                        }
+                        out.toByteArray()
+                    }
+                } ?: return@launch
+                val decoded = decodeTextFile(data)
+                data.fill(0)
+                when (decoded) {
+                    TextFileDecode.TooLarge -> v.say("文件超过 256 KB，建议作为附件添加")
+                    TextFileDecode.Binary -> v.say("这是二进制文件，请作为附件添加")
+                    is TextFileDecode.Ok -> {
+                        val existing = doc?.field(fid)?.let { ItemDoc.text(it, "value") }.orEmpty()
+                        if (existing.isNotBlank()) {
+                            replaceAsk = Triple(fid, name, decoded.text)
+                        } else {
+                            applyImportedText(fid, name, decoded.text)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                v.say(errorText(e))
+            }
         }
     }
 
@@ -222,7 +298,13 @@ fun EditorScreen(activity: MainActivity, vaultId: String, itemId: String?, templ
                             FieldEditor(
                                 f, d.sections, reveal[ItemDoc.idOf(f)] == true,
                                 onReveal = { id -> reveal[id] = reveal[id] != true },
+                                onEnsureRevealed = { id -> reveal[id] = true },
                                 onGenerate = { id -> genFor = id },
+                                onImportFile = { id ->
+                                    importFor = id
+                                    pickFieldFile.launch(arrayOf("*/*"))
+                                },
+                                onToast = { msg -> v.say(msg) },
                                 edit = ::edit,
                             )
                         }
@@ -234,21 +316,23 @@ fun EditorScreen(activity: MainActivity, vaultId: String, itemId: String?, templ
                 Box {
                     OutlinedButton(onClick = { addMenu = true }) { Text("＋ 添加字段") }
                     DropdownMenu(addMenu, { addMenu = false }) {
-                        KINDS.forEach { (k, l) ->
+                        FIELD_KINDS.forEach { (k, l) ->
                             DropdownMenuItem({ Text(l) }, onClick = {
                                 addMenu = false
-                                edit { it.withField(ItemDoc.newField(newShortId("f"), l, k)) }
+                                val fid = newShortId("f")
+                                if (k == CONCEALED_MULTILINE) reveal[fid] = true
+                                edit { it.withField(ItemDoc.newFieldByUiKind(fid, l, k)) }
                             })
                         }
-                        DropdownMenuItem({ Text("多行密文（恢复码、私钥）") }, onClick = {
-                            addMenu = false
-                            edit { it.withField(ItemDoc.newField(newShortId("f"), "多行密文", "concealed", multiline = true)) }
-                        })
                         HorizontalDivider()
                         presets().forEach { p ->
                             DropdownMenuItem({ Text(ItemDoc.text(p, "label")) }, onClick = {
                                 addMenu = false
-                                edit { it.withField(ItemDoc.patch(p, "id", JsonPrimitive(newShortId("f")))) }
+                                val fid = newShortId("f")
+                                val pKind = ItemDoc.text(p, "kind")
+                                val pMulti = (p["multiline"] as? JsonPrimitive)?.contentOrNull == "true"
+                                if (pMulti && (pKind == "concealed" || pKind == "pin")) reveal[fid] = true
+                                edit { it.withField(ItemDoc.patch(p, "id", JsonPrimitive(fid))) }
                             })
                         }
                     }
@@ -335,6 +419,12 @@ fun EditorScreen(activity: MainActivity, vaultId: String, itemId: String?, templ
             activity.back()
         }
     }
+    replaceAsk?.let { (fid, fileName, text) ->
+        ConfirmDialog("替换字段内容？", "将用“$fileName”的内容替换当前字段内容。", "替换", false, { replaceAsk = null }) {
+            replaceAsk = null
+            applyImportedText(fid, fileName, text)
+        }
+    }
     removeAsk?.let { (what, id) ->
         if (what == "passkey") {
             ConfirmDialog("删除通行密钥？", "保存后生效；之后需要在网站上重新创建。", "删除", true, { removeAsk = null }) {
@@ -360,13 +450,19 @@ private fun FieldEditor(
     sections: List<JsonObject>,
     revealed: Boolean,
     onReveal: (String) -> Unit,
+    onEnsureRevealed: (String) -> Unit,
     onGenerate: (String) -> Unit,
+    onImportFile: (String) -> Unit,
+    onToast: (String) -> Unit,
     edit: ((ItemDoc) -> ItemDoc) -> Unit,
 ) {
     val id = ItemDoc.idOf(f)
     val kind = ItemDoc.text(f, "kind")
-    val multiline = (f["multiline"] as? JsonPrimitive)?.contentOrNull == "true" || kind == "multiline"
+    val rawMultiline = (f["multiline"] as? JsonPrimitive)?.contentOrNull == "true"
+    val multiline = isMultilineField(kind, rawMultiline)
+    val uiKind = uiKindOf(kind, rawMultiline)
     val secret = kind == "concealed" || kind == "pin"
+    val valueText = ItemDoc.text(f, "value")
     var menu by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -375,8 +471,16 @@ private fun FieldEditor(
                 placeholder = { Text("字段名") }, singleLine = true, textStyle = TextStyle(fontSize = 13.sp),
             )
             if (secret) {
-                IconButton(onClick = { onReveal(id) }) { Icon(if (revealed) Icons.Filled.VisibilityOff else Icons.Filled.Visibility, if (revealed) "隐藏" else "显示") }
-                IconButton(onClick = { onGenerate(id) }) { Icon(Icons.Filled.Key, "生成") }
+                if (!multiline || valueText.isNotEmpty()) {
+                    IconButton(onClick = { onReveal(id) }) { Icon(if (revealed) Icons.Filled.VisibilityOff else Icons.Filled.Visibility, if (revealed) "隐藏" else if (multiline) "展开编辑" else "显示") }
+                }
+                if (multiline) {
+                    IconButton(onClick = { onImportFile(id) }) { Icon(Icons.Filled.UploadFile, "从文件导入") }
+                } else {
+                    IconButton(onClick = { onGenerate(id) }) { Icon(Icons.Filled.Key, "生成") }
+                }
+            } else if (multiline) {
+                IconButton(onClick = { onImportFile(id) }) { Icon(Icons.Filled.UploadFile, "从文件导入") }
             } else if (ItemDoc.text(f, "purpose") == "username") {
                 IconButton(onClick = { onGenerate(id) }) { Icon(Icons.Filled.Key, "生成用户名") }
             }
@@ -384,8 +488,12 @@ private fun FieldEditor(
                 IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, "字段设置") }
                 DropdownMenu(menu, { menu = false }) {
                     Text("类型", Modifier.padding(horizontal = 12.dp), fontSize = 12.sp, color = muted)
-                    (KINDS + if (KINDS.none { it.first == kind }) listOf(kind to kind) else emptyList()).forEach { (k, l) ->
-                        DropdownMenuItem({ Text(if (k == kind) "✓ $l" else l) }, onClick = { menu = false; edit { it.withFieldKind(id, k) } })
+                    (FIELD_KINDS + if (FIELD_KINDS.none { it.first == uiKind }) listOf(uiKind to uiKind) else emptyList()).forEach { (k, l) ->
+                        DropdownMenuItem({ Text(if (k == uiKind) "✓ $l" else l) }, onClick = {
+                            menu = false
+                            if (k == CONCEALED_MULTILINE && valueText.isEmpty()) onEnsureRevealed(id)
+                            edit { it.withFieldUiKind(id, k) }
+                        })
                     }
                     if (sections.isNotEmpty()) {
                         HorizontalDivider()
@@ -417,17 +525,55 @@ private fun FieldEditor(
                 }
             }
             kind == "boolean" -> Row(verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(ItemDoc.text(f, "value") == "true", { b -> edit { it.withFieldValue(id, if (b) "true" else "false") } })
+                Checkbox(valueText == "true", { b -> edit { it.withFieldValue(id, if (b) "true" else "false") } })
                 Text("是")
             }
+            secret && multiline && !revealed && valueText.isNotEmpty() -> {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(end = 8.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp))
+                        .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("••••••••••••", fontFamily = FontFamily.Monospace, fontSize = 15.sp)
+                        Text(
+                            "${countLines(valueText)} 行 · ${bytes(utf8ByteLength(valueText))}，已隐藏",
+                            fontSize = 12.sp,
+                            color = muted,
+                        )
+                    }
+                    TextButton(onClick = { onReveal(id) }) { Text("展开编辑") }
+                }
+            }
             else -> OutlinedTextField(
-                ItemDoc.text(f, "value"), { s -> edit { it.withFieldValue(id, s) } },
+                valueText,
+                { s ->
+                    if (kind == "concealed" && !multiline && hasMultipleLines(s)) {
+                        onEnsureRevealed(id)
+                        edit { it.withFieldMultiline(id, true).withFieldValue(id, s) }
+                        onToast("检测到多行内容，已切换为多行密文")
+                    } else {
+                        if (secret && multiline && !revealed) onEnsureRevealed(id)
+                        edit { it.withFieldValue(id, s) }
+                    }
+                },
                 Modifier.fillMaxWidth().padding(end = 8.dp),
                 singleLine = !multiline,
-                minLines = if (multiline) 3 else 1,
-                placeholder = { if (kind == "totp") Text("otpauth://… 或密钥") },
+                minLines = if (multiline) 4 else 1,
+                maxLines = if (multiline) 12 else 1,
+                placeholder = {
+                    when {
+                        kind == "totp" -> Text("otpauth://… 或密钥")
+                        secret && multiline -> Text("粘贴多行密文，或点右上角从文件导入")
+                    }
+                },
                 visualTransformation = if (secret && !revealed && !multiline) PasswordVisualTransformation() else VisualTransformation.None,
-                textStyle = TextStyle(fontFamily = if (secret || kind == "totp") FontFamily.Monospace else FontFamily.Default, fontSize = 15.sp),
+                textStyle = TextStyle(fontFamily = if (secret || kind == "totp") FontFamily.Monospace else FontFamily.Default, fontSize = if (multiline && secret) 13.5.sp else 15.sp),
                 keyboardOptions = KeyboardOptions(
                     keyboardType = when (kind) {
                         "pin", "number" -> KeyboardType.NumberPassword.takeIf { kind == "pin" } ?: KeyboardType.Number
@@ -439,7 +585,7 @@ private fun FieldEditor(
                     },
                     autoCorrectEnabled = !(secret || kind == "totp"),
                 ),
-                supportingText = if (secret && multiline && !revealed) ({ Text("多行密文：保存后默认隐藏，可按行复制") }) else null,
+                supportingText = if (secret && multiline) ({ Text("多行密文：保存后默认隐藏") }) else null,
             )
         }
     }

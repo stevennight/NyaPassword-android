@@ -1,5 +1,6 @@
 package app.nya.password
 
+import app.nya.password.core.CONCEALED_MULTILINE
 import app.nya.password.core.Content
 import app.nya.password.core.ItemDoc
 import app.nya.password.core.PlainJson
@@ -86,6 +87,24 @@ class ItemDocTest {
         assertEquals(4, d.fields.size)
         val addr = ItemDoc.newField("f_a", "地址", "address")
         assertTrue(addr["value"] is JsonObject)
+    }
+
+    @Test
+    fun switchingUiKindUpdatesMultilineCleanly() {
+        var d = ItemDoc(json)
+        d = d.withFieldUiKind("password", CONCEALED_MULTILINE)
+        val pwMulti = d.field("password")!!
+        assertEquals("concealed", pwMulti["kind"]!!.jsonPrimitive.content)
+        assertEquals("true", pwMulti["multiline"]!!.jsonPrimitive.content)
+
+        d = d.withFieldUiKind("password", "concealed")
+        val pwSingle = d.field("password")!!
+        assertEquals("concealed", pwSingle["kind"]!!.jsonPrimitive.content)
+        assertNull(pwSingle["multiline"])
+
+        val created = ItemDoc.newFieldByUiKind("f_ml", "多行密文", CONCEALED_MULTILINE)
+        assertEquals("concealed", created["kind"]!!.jsonPrimitive.content)
+        assertEquals("true", created["multiline"]!!.jsonPrimitive.content)
     }
 
     @Test

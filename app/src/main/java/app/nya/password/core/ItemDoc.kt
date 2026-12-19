@@ -91,6 +91,14 @@ class ItemDoc(val root: JsonObject) {
     fun withFieldValue(id: String, value: JsonElement) = patchIn("fields", id, "value", value)
     fun withFieldLabel(id: String, label: String) = patchIn("fields", id, "label", JsonPrimitive(label))
     fun withFieldKind(id: String, kind: String) = patchIn("fields", id, "kind", JsonPrimitive(kind))
+    fun withFieldMultiline(id: String, multiline: Boolean) =
+        patchIn("fields", id, "multiline", if (multiline) JsonPrimitive(true) else null)
+    fun withFieldUiKind(id: String, uiKind: String): ItemDoc =
+        if (uiKind == CONCEALED_MULTILINE) {
+            withFieldKind(id, "concealed").withFieldMultiline(id, true)
+        } else {
+            withFieldKind(id, uiKind).withFieldMultiline(id, false)
+        }
     fun withFieldSection(id: String, section: String?) = patchIn("fields", id, "section", section?.let { JsonPrimitive(it) })
     fun withoutField(id: String) = removeFrom("fields", id)
     fun withField(f: JsonObject) = appendTo("fields", f)
@@ -148,6 +156,13 @@ class ItemDoc(val root: JsonObject) {
                 if (purpose != null) put("purpose", purpose)
                 put("value", if (kind == "address") JsonObject(emptyMap()) else JsonPrimitive(""))
                 if (multiline) put("multiline", true)
+            }
+
+        fun newFieldByUiKind(id: String, label: String, uiKind: String): JsonObject =
+            if (uiKind == CONCEALED_MULTILINE) {
+                newField(id, label, "concealed", multiline = true)
+            } else {
+                newField(id, label, uiKind)
             }
 
         fun text(o: JsonObject, key: String): String = when (val v = o[key]) {

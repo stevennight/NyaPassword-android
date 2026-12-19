@@ -6,6 +6,7 @@ import androidx.core.net.toUri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -75,8 +76,12 @@ import app.nya.password.core.ItemView
 import app.nya.password.core.Reprompt
 import app.nya.password.core.RevisionInfo
 import app.nya.password.core.Vault
+import app.nya.password.core.countLines
 import app.nya.password.core.decode
 import app.nya.password.core.errorText
+import app.nya.password.core.isMultilineField
+import app.nya.password.core.suggestedFileName
+import app.nya.password.core.utf8ByteLength
 import app.nya.password.vault
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -93,6 +98,7 @@ import java.util.Locale
 val MATCH_LABEL = mapOf(
     "domain" to "域名匹配", "host" to "主机匹配", "starts_with" to "前缀匹配", "exact" to "完全匹配", "regex" to "正则", "never" to "从不填写",
 )
+private val LINE_SPLIT = Regex("\\r?\\n")
 
 fun dateTime(ms: Long): String = if (ms <= 0) "—" else SimpleDateFormat("yyyy/M/d HH:mm", Locale.CHINA).format(Date(ms))
 
@@ -126,6 +132,7 @@ fun ItemDetailScreen(activity: MainActivity, vaultId: String, itemId: String) {
     var history by remember { mutableStateOf(false) }
     var conflicts by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var savingField by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     // opening this item ends a verification of another one ("使用前需要验证")
     LaunchedEffect(vaultId, itemId) { v.opened(vaultId, itemId) }
@@ -143,6 +150,22 @@ fun ItemDetailScreen(activity: MainActivity, vaultId: String, itemId: String) {
         scope.launch {
             try {
                 val data = v.call { it.attachment(vaultId, itemId, attId) }
+                withContext(Dispatchers.IO) { context.contentResolver.openOutputStream(uri)?.use { it.write(data) } }
+                data.fill(0)
+                v.say("已保存")
+            } catch (e: Exception) {
+                v.say(errorText(e))
+            }
+        }
+    }
+
+    val saveFieldFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri: Uri? ->
+        val (_, content) = savingField ?: return@rememberLauncherForActivityResult
+        savingField = null
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            try {
+                val data = content.toByteArray(Charsets.UTF_8)
                 withContext(Dispatchers.IO) { context.contentResolver.openOutputStream(uri)?.use { it.write(data) } }
                 data.fill(0)
                 v.say("已保存")
@@ -265,7 +288,17 @@ fun ItemDetailScreen(activity: MainActivity, vaultId: String, itemId: String) {
             }.filter { it.second.isNotEmpty() }
             groups.forEach { (label, fields) ->
                 Group(title = label.ifEmpty { null }) {
-                    fields.forEachIndexed { i, f -> FieldRow(v, f, divider = i > 0 || label.isNotEmpty()) }
+                    fields.forEachIndexed { i, f ->
+                        FieldRow(
+                            v,
+                            f,
+                            divider = i > 0 || label.isNotEmpty(),
+                            onExport = { fileName, content ->
+                                savingField = fileName to content
+                                saveFieldFile.launch(fileName)
+                            },
+                        )
+                    }
                 }
             }
 
@@ -361,69 +394,94 @@ fun ItemDetailScreen(activity: MainActivity, vaultId: String, itemId: String) {
     if (conflicts && !locked) ConflictsDialog(v, vaultId, itemId, c) { conflicts = false }
 }
 
-/** One field: label, value (hidden for secrets), reveal / copy, per-line copy for multi-line secrets, live TOTP. */
+/** One field: label, value (hidden for secrets), reveal / copy, file export and per-line copy for multi-line values, live TOTP. */
 @Composable
-fun FieldRow(v: Vault, f: ItemField, divider: Boolean) {
+fun FieldRow(v: Vault, f: ItemField, divider: Boolean, onExport: (fileName: String, content: String) -> Unit = { _, _ -> }) {
     val context = LocalContext.current
     var shown by remember { mutableStateOf(false) }
     var lines by remember { mutableStateOf(false) }
     val text = f.text
-    val multi = f.multiline || f.kind == "multiline"
-    val lineList = text.split('\n').filter { it.isNotBlank() }
+    val multi = isMultilineField(f.kind, f.multiline, text)
+    val lineCount = countLines(text)
+    val byteSize = utf8ByteLength(text)
+    val lineList = text.split(LINE_SPLIT).filter { it.isNotBlank() }
     Column(Modifier.fillMaxWidth()) {
         if (divider) HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant)
         Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
-            Text(f.label.ifBlank { f.id }, fontSize = 12.5.sp, color = muted)
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    when {
-                        f.kind == "totp" -> TotpCode(v, text)
-                        f.secret && !shown -> Text(
-                            "••••••••••••" + if (multi && lineList.size > 1) "（${lineList.size} 行，已隐藏）" else "",
-                            fontFamily = FontFamily.Monospace, fontSize = 15.sp,
-                        )
-                        multi -> Text(text, fontFamily = if (f.secret) FontFamily.Monospace else FontFamily.Default, fontSize = 14.5.sp)
-                        f.kind == "url" && text.startsWith("http") -> Text(
-                            text,
-                            Modifier.clickable { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, text.toUri())) } },
-                            color = MaterialTheme.colorScheme.primary, fontSize = 15.sp,
-                        )
-                        f.kind == "reference" -> Chip("引用：$text")
-                        f.kind == "boolean" -> Text(if (text == "true") "是" else "否", fontSize = 15.sp)
-                        f.kind == "concealed" -> Text(pwChars(text), fontFamily = FontFamily.Monospace, fontSize = 15.sp)
-                        else -> Text(text, fontFamily = if (f.secret) FontFamily.Monospace else FontFamily.Default, fontSize = 15.sp)
-                    }
-                }
+                Text(f.label.ifBlank { f.id }, Modifier.weight(1f), fontSize = 12.5.sp, color = muted)
                 if (f.secret) {
                     IconButton(onClick = { shown = !shown }) {
                         Icon(if (shown) Icons.Filled.VisibilityOff else Icons.Filled.Visibility, if (shown) "隐藏" else "显示", tint = muted)
                     }
                 }
                 if (f.kind != "totp") {
-                    IconButton(onClick = { copy(v, context, text, f.label, f.secret) }) { Icon(Icons.Filled.ContentCopy, if (multi) "全部复制" else "复制", tint = muted) }
+                    IconButton(onClick = { copy(v, context, text, f.label, f.secret) }) { Icon(Icons.Filled.ContentCopy, if (multi) "复制全部" else "复制", tint = muted) }
                 }
             }
-            if (multi && f.secret && lineList.size > 1) {
-                TextButton(onClick = { lines = true }, contentPadding = PaddingValues(0.dp)) { Text("按行复制") }
+            when {
+                f.kind == "totp" -> TotpCode(v, text)
+                f.secret && !shown -> Text(
+                    "••••••••••••" + if (multi) "（${lineCount} 行 · ${bytes(byteSize)}，已隐藏）" else "",
+                    fontFamily = FontFamily.Monospace, fontSize = 15.sp,
+                )
+                multi -> Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(top = 4.dp)
+                        .heightIn(max = 240.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp))
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                ) {
+                    Text(
+                        text,
+                        fontFamily = if (f.secret || f.purpose == "ssh-public-key") FontFamily.Monospace else FontFamily.Default,
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp,
+                    )
+                }
+                f.kind == "url" && text.startsWith("http") -> Text(
+                    text,
+                    Modifier.clickable { runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, text.toUri())) } },
+                    color = MaterialTheme.colorScheme.primary, fontSize = 15.sp,
+                )
+                f.kind == "reference" -> Chip("引用：$text")
+                f.kind == "boolean" -> Text(if (text == "true") "是" else "否", fontSize = 15.sp)
+                f.kind == "concealed" -> Text(pwChars(text), fontFamily = FontFamily.Monospace, fontSize = 15.sp)
+                else -> Text(text, fontFamily = if (f.secret) FontFamily.Monospace else FontFamily.Default, fontSize = 15.sp)
+            }
+            if (multi) {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    TextButton(
+                        onClick = { onExport(suggestedFileName(f.label, f.id, text), text) },
+                        contentPadding = PaddingValues(0.dp),
+                    ) { Text("导出文件") }
+                    if (lineList.size > 1) {
+                        TextButton(onClick = { lines = true }, contentPadding = PaddingValues(0.dp)) { Text("按行复制") }
+                    }
+                }
             }
         }
     }
     if (lines) {
         AlertDialog(
             onDismissRequest = { lines = false },
-            title = { Text(f.label) },
+            title = { Text(f.label.ifBlank { f.id }) },
             text = {
                 LazyColumn(Modifier.heightIn(max = 480.dp)) {
                     items(lineList.withIndex().toList()) { (i, l) ->
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(if (shown) l else "••••••", Modifier.weight(1f), fontFamily = FontFamily.Monospace, fontSize = 14.sp)
-                            TextButton(onClick = { copy(v, context, l, "第 ${i + 1} 行", true) }) { Text("复制") }
+                            Text(if (!f.secret || shown) l else "••••••", Modifier.weight(1f), fontFamily = FontFamily.Monospace, fontSize = 14.sp)
+                            TextButton(onClick = { copy(v, context, l, "第 ${i + 1} 行", f.secret) }) { Text("复制") }
                         }
                     }
                 }
             },
             confirmButton = { TextButton(onClick = { lines = false }) { Text("完成") } },
-            dismissButton = { TextButton(onClick = { shown = !shown }) { Text(if (shown) "隐藏" else "显示") } },
+            dismissButton = if (f.secret) ({ TextButton(onClick = { shown = !shown }) { Text(if (shown) "隐藏" else "显示") } }) else null,
         )
     }
 }
@@ -512,12 +570,20 @@ fun HistoryDialog(v: Vault, vaultId: String, itemId: String, current: Content, o
                         TextButton(onClick = { showPw = !showPw }) { Text(if (showPw) "隐藏" else "显示") }
                     }
                     current.history.reversed().forEach { h ->
+                        val raw = show(h.value)
+                        val multi = raw.contains('\n') || raw.contains('\r')
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text(if (showPw) show(h.value) else "••••••••", fontFamily = FontFamily.Monospace, fontSize = 13.5.sp)
+                                Text(
+                                    if (showPw) raw else "••••••••" + if (multi) "（${countLines(raw)} 行）" else "",
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = if (showPw && multi) 12.5.sp else 13.5.sp,
+                                    maxLines = if (showPw && multi) 6 else 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                                 Text("${h.label.ifEmpty { h.field }} · 用到 ${dateTime(h.until)}", fontSize = 11.5.sp, color = muted)
                             }
-                            TextButton(onClick = { copy(v, context, show(h.value), "旧密码", true) }) { Text("复制") }
+                            TextButton(onClick = { copy(v, context, raw, "旧密码", true) }) { Text("复制") }
                         }
                     }
                 }
