@@ -69,6 +69,7 @@ import app.nya.password.core.AuditEntry
 import app.nya.password.core.AutoLock
 import app.nya.password.core.DeviceRecord
 import app.nya.password.core.EmergencyKit
+import app.nya.password.core.UpdateChannel
 import app.nya.password.core.Updater
 import app.nya.password.core.decode
 import app.nya.password.core.errorText
@@ -120,6 +121,7 @@ fun SettingsScreen(activity: MainActivity, pad: PaddingValues) {
     var screenOff by remember { mutableStateOf(v.prefs.lockOnScreenOff) }
     var bio by remember { mutableStateOf(v.prefs.biometric) }
     var checkUpdates by remember { mutableStateOf(v.prefs.checkUpdates) }
+    var updateChannel by remember { mutableStateOf(v.prefs.updateChannel) }
     var kit by remember { mutableStateOf<EmergencyKit?>(null) }
     var devices by remember { mutableStateOf<List<DeviceRecord>?>(null) }
     var audit by remember { mutableStateOf<List<AuditEntry>?>(null) }
@@ -187,10 +189,23 @@ fun SettingsScreen(activity: MainActivity, pad: PaddingValues) {
                 when (c) {
                     SettingsCategory.GENERAL -> {
                         Text("外观跟随系统的浅色 / 深色设置。", Modifier.padding(horizontal = 4.dp), fontSize = 12.5.sp, color = muted)
-                        AboutCard(activity, checkUpdates) {
-                            checkUpdates = it
-                            v.prefs.checkUpdates = it
-                        }
+                        AboutCard(
+                            activity = activity,
+                            checkUpdates = checkUpdates,
+                            onCheckUpdates = {
+                                checkUpdates = it
+                                v.prefs.checkUpdates = it
+                            },
+                            updateChannel = updateChannel,
+                            onUpdateChannel = {
+                                if (it != updateChannel) {
+                                    updateChannel = it
+                                    v.prefs.updateChannel = it
+                                    activity.updates.reset()
+                                    activity.updates.check(quiet = false, channel = it)
+                                }
+                            },
+                        )
                     }
 
                     SettingsCategory.SECURITY -> Group(title = "解锁与锁定") {
@@ -648,19 +663,34 @@ class UpdateModel(private val activity: MainActivity) {
     var message by mutableStateOf("")
     var checkedAt by mutableLongStateOf(0L)
     private var apk: File? = null
+    private var checkSeq = 0
 
-    fun check(quiet: Boolean = false) {
+    fun reset() {
+        if (state == "downloading") return
+        checkSeq++
+        state = ""
+        latest = null
+        message = ""
+        checkedAt = 0L
+        apk = null
+    }
+
+    fun check(quiet: Boolean = false, channel: UpdateChannel = activity.vault.prefs.updateChannel) {
         if (state == "checking" || state == "downloading") return
+        val seq = ++checkSeq
         state = "checking"
         message = ""
         activity.vault.scope.launch {
             try {
-                val r = withContext(Dispatchers.IO) { Updater.latest() }
+                val r = withContext(Dispatchers.IO) { Updater.latest(channel = channel) }
+                if (seq != checkSeq) return@launch
                 checkedAt = System.currentTimeMillis()
                 latest = r
+                apk = null
                 state = if (r != null && Updater.newer(r.version, BuildConfig.VERSION_NAME)) "available" else "up_to_date"
                 if (r == null && !quiet) message = "没有找到发布（${BuildConfig.UPDATE_REPO}）"
             } catch (e: Exception) {
+                if (seq != checkSeq) return@launch
                 state = if (quiet) "" else "failed"
                 message = "检查失败：${e.message}"
             }
@@ -700,7 +730,13 @@ class UpdateModel(private val activity: MainActivity) {
 }
 
 @Composable
-private fun AboutCard(activity: MainActivity, checkUpdates: Boolean, onCheckUpdates: (Boolean) -> Unit) {
+private fun AboutCard(
+    activity: MainActivity,
+    checkUpdates: Boolean,
+    onCheckUpdates: (Boolean) -> Unit,
+    updateChannel: UpdateChannel,
+    onUpdateChannel: (UpdateChannel) -> Unit,
+) {
     val u = activity.updates
     var notes by remember { mutableStateOf(false) }
     Group(title = "关于") {
@@ -711,7 +747,7 @@ private fun AboutCard(activity: MainActivity, checkUpdates: Boolean, onCheckUpda
                 if (u.state == "available") {
                     Button(onClick = u::install) { Text("更新到 ${u.latest?.version}") }
                 } else {
-                    OutlinedButton(onClick = { u.check() }, enabled = u.state != "checking" && u.state != "downloading") {
+                    OutlinedButton(onClick = { u.check(channel = updateChannel) }, enabled = u.state != "checking" && u.state != "downloading") {
                         Text(if (u.state == "checking") "检查中…" else "检查更新")
                     }
                 }
@@ -742,6 +778,18 @@ private fun AboutCard(activity: MainActivity, checkUpdates: Boolean, onCheckUpda
                     }
                 }
             }
+        }
+        Field(
+            "更新通道",
+            if (updateChannel == UpdateChannel.BETA) "包含测试版（预发布）和稳定版更新" else "仅接收稳定版更新",
+            enabled = u.state != "downloading",
+        ) {
+            Seg(
+                listOf(UpdateChannel.STABLE to "稳定版", UpdateChannel.BETA to "Beta 版"),
+                updateChannel,
+                enabled = u.state != "downloading",
+                onPick = onUpdateChannel,
+            )
         }
         SwitchField("启动时检查新版本", "从 GitHub（${BuildConfig.UPDATE_REPO}）查看是否有新版本；是否安装由你决定", checkUpdates, onChange = onCheckUpdates)
     }

@@ -2,6 +2,7 @@ package app.nya.password
 
 import app.nya.password.core.KitQr
 import app.nya.password.core.Origins
+import app.nya.password.core.UpdateChannel
 import app.nya.password.core.Updater
 import app.nya.password.core.errorText
 import app.nya.password.core.passkeyText
@@ -48,6 +49,69 @@ class UpdaterTest {
         // only an asset with the expected name counts
         assertNull(Updater.parseRelease("""{"tag_name":"v1.0.0","assets":[{"name":"x.apk","browser_download_url":"https://example.com/x.apk"}]}"""))
         assertNull(Updater.parseRelease("not json"))
+    }
+
+    @Test
+    fun updateChannelsAndReleaseSelection() {
+        assertEquals(UpdateChannel.STABLE, UpdateChannel.defaultForVersion("0.1.11"))
+        assertEquals(UpdateChannel.BETA, UpdateChannel.defaultForVersion("0.1.11-beta.1"))
+        assertEquals(UpdateChannel.STABLE, UpdateChannel.fromId("stable"))
+        assertEquals(UpdateChannel.BETA, UpdateChannel.fromId("beta"))
+        assertNull(UpdateChannel.fromId(null))
+        assertNull(UpdateChannel.fromId("unknown"))
+
+        // Stable channel rejects draft, prerelease flag, and prerelease tag suffix.
+        val draftJson = """{"tag_name":"v0.2.0","draft":true,"prerelease":false,"assets":[{"name":"NyaPassword-Android_0.2.0.apk","browser_download_url":"https://example.com/a.apk"}]}"""
+        val preFlagJson = """{"tag_name":"v0.2.0","draft":false,"prerelease":true,"assets":[{"name":"NyaPassword-Android_0.2.0.apk","browser_download_url":"https://example.com/a.apk"}]}"""
+        val preTagJson = """{"tag_name":"v0.2.0-beta.1","draft":false,"prerelease":false,"assets":[{"name":"NyaPassword-Android_0.2.0-beta.1.apk","browser_download_url":"https://example.com/b1.apk"}]}"""
+        assertNull(Updater.parseRelease(draftJson, UpdateChannel.STABLE))
+        assertNull(Updater.parseRelease(preFlagJson, UpdateChannel.STABLE))
+        assertNull(Updater.parseRelease(preTagJson, UpdateChannel.STABLE))
+        assertNotNull(Updater.parseRelease(preTagJson, UpdateChannel.BETA))
+        assertNull(Updater.parseRelease(draftJson, UpdateChannel.BETA))
+
+        // Beta channel picks highest SemVer among non-draft releases that have the expected APK asset.
+        val listJson = """
+            [
+              {"tag_name":"v0.2.0-beta.2","draft":false,"prerelease":true,"assets":[
+                {"name":"NyaPassword-Android_0.2.0-beta.2.apk","browser_download_url":"https://example.com/b2.apk"},
+                {"name":"NyaPassword-Android_0.2.0-beta.2.apk.sha256","browser_download_url":"https://example.com/b2.sha256"}
+              ]},
+              {"tag_name":"v0.2.0-beta.10","draft":false,"prerelease":true,"assets":[
+                {"name":"NyaPassword-Android_0.2.0-beta.10.apk","browser_download_url":"https://example.com/b10.apk"},
+                {"name":"NyaPassword-Android_0.2.0-beta.10.apk.sha256","browser_download_url":"https://example.com/b10.sha256"}
+              ]},
+              {"tag_name":"v0.3.0-beta.1","draft":true,"prerelease":true,"assets":[
+                {"name":"NyaPassword-Android_0.3.0-beta.1.apk","browser_download_url":"https://example.com/draft.apk"}
+              ]},
+              {"tag_name":"v0.4.0-beta.1","draft":false,"prerelease":true,"assets":[
+                {"name":"wrong.apk","browser_download_url":"https://example.com/wrong.apk"}
+              ]},
+              {"tag_name":"v0.1.11","draft":false,"prerelease":false,"assets":[
+                {"name":"NyaPassword-Android_0.1.11.apk","browser_download_url":"https://example.com/s11.apk"}
+              ]}
+            ]
+        """.trimIndent()
+        val bestBeta = assertNotNull(Updater.parseReleases(listJson, UpdateChannel.BETA))
+        assertEquals("0.2.0-beta.10", bestBeta.version)
+        assertEquals("https://example.com/b10.apk", bestBeta.apkUrl)
+        assertEquals("https://example.com/b10.sha256", bestBeta.sha256Url)
+
+        val bestStable = assertNotNull(Updater.parseReleases(listJson, UpdateChannel.STABLE))
+        assertEquals("0.1.11", bestStable.version)
+
+        // Stable release supersedes its prereleases on the Beta channel too.
+        val withStable = """
+            [
+              {"tag_name":"v0.2.0-beta.10","draft":false,"prerelease":true,"assets":[
+                {"name":"NyaPassword-Android_0.2.0-beta.10.apk","browser_download_url":"https://example.com/b10.apk"}
+              ]},
+              {"tag_name":"v0.2.0","draft":false,"prerelease":false,"assets":[
+                {"name":"NyaPassword-Android_0.2.0.apk","browser_download_url":"https://example.com/s20.apk"}
+              ]}
+            ]
+        """.trimIndent()
+        assertEquals("0.2.0", assertNotNull(Updater.parseReleases(withStable, UpdateChannel.BETA)).version)
     }
 
     @Test

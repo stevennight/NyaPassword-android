@@ -98,7 +98,7 @@ class MainActivity : SecureActivity() {
                 Surface(color = MaterialTheme.colorScheme.background) { Root() }
             }
         }
-        if (vault.prefs.checkUpdates) updates.check(quiet = true)
+        if (vault.prefs.checkUpdates) updates.check(quiet = true, channel = vault.prefs.updateChannel)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {

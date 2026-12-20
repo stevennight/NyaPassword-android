@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PersistableBundle
 import androidx.core.content.edit
+import app.nya.password.BuildConfig
 
 /** App settings (nothing secret). */
 class Prefs(context: Context) {
@@ -39,6 +40,12 @@ class Prefs(context: Context) {
     var checkUpdates: Boolean
         get() = p.getBoolean("check_updates", true)
         set(v) = p.edit { putBoolean("check_updates", v) }
+
+    /** Update channel: explicit persisted choice ("stable" / "beta"), or smart default from app version. */
+    var updateChannel: UpdateChannel
+        get() = UpdateChannel.fromId(p.getString("update_channel", null))
+            ?: UpdateChannel.defaultForVersion(BuildConfig.VERSION_NAME)
+        set(v) = p.edit { putString("update_channel", v.id) }
 
     /** Autofill suggestions in the keyboard's suggestion strip (Android 11+); off: the drop-down under the field. */
     var inlineApps: Boolean

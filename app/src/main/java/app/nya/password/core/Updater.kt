@@ -10,11 +10,26 @@ import app.nya.password.BuildConfig
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+
+/** Release track for the in-app updater. */
+enum class UpdateChannel(val id: String) {
+    STABLE("stable"),
+    BETA("beta");
+
+    companion object {
+        fun fromId(id: String?): UpdateChannel? = entries.find { it.id == id }
+
+        /** Prerelease builds default to [BETA] until the user explicitly chooses otherwise. */
+        fun defaultForVersion(version: String): UpdateChannel =
+            if (version.contains('-')) BETA else STABLE
+    }
+}
 
 /**
  * Updates from GitHub Releases (design doc §3.4): the release workflow
@@ -27,18 +42,39 @@ import java.security.MessageDigest
 object Updater {
     data class Release(val version: String, val apkUrl: String, val sha256Url: String?, val notes: String, val page: String)
 
+    private val SEMVER = Regex("""^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$""")
+
     fun assetName(version: String) = "NyaPassword-Android_$version.apk"
 
-    /** Parses `GET /repos/<repo>/releases/latest`; null without the expected APK asset. */
-    fun parseRelease(json: String): Release? = runCatching {
-        val o = PlainJson.parseToJsonElement(json) as JsonObject
+    private fun parseReleaseObject(o: JsonObject, channel: UpdateChannel): Release? {
         fun s(k: String) = (o[k] as? JsonPrimitive)?.contentOrNull
-        val version = s("tag_name")?.removePrefix("v") ?: return null
+        fun b(k: String) = (o[k] as? JsonPrimitive)?.booleanOrNull == true
+        if (b("draft")) return null
+        val version = s("tag_name")?.removePrefix("v")?.takeIf { SEMVER.matches(it) } ?: return null
+        val isPre = b("prerelease") || version.contains('-')
+        if (channel == UpdateChannel.STABLE && isPre) return null
         val assets = (o["assets"] as? JsonArray)?.mapNotNull { it as? JsonObject } ?: return null
         fun url(name: String) = assets.firstOrNull { (it["name"] as? JsonPrimitive)?.contentOrNull == name }
             ?.let { (it["browser_download_url"] as? JsonPrimitive)?.contentOrNull }
         val apk = url(assetName(version)) ?: return null
-        Release(version, apk, url(assetName(version) + ".sha256"), s("body") ?: "", s("html_url") ?: "")
+        return Release(version, apk, url(assetName(version) + ".sha256"), s("body") ?: "", s("html_url") ?: "")
+    }
+
+    /** Parses `GET /repos/<repo>/releases/latest`; null without the expected APK asset. */
+    fun parseRelease(json: String, channel: UpdateChannel = UpdateChannel.STABLE): Release? = runCatching {
+        val o = PlainJson.parseToJsonElement(json) as JsonObject
+        parseReleaseObject(o, channel)
+    }.getOrNull()
+
+    /** Parses `GET /repos/<repo>/releases?per_page=30` and returns the highest SemVer release for [channel]. */
+    fun parseReleases(json: String, channel: UpdateChannel = UpdateChannel.BETA): Release? = runCatching {
+        val list = PlainJson.parseToJsonElement(json) as JsonArray
+        var best: Release? = null
+        for (el in list) {
+            val r = (el as? JsonObject)?.let { parseReleaseObject(it, channel) } ?: continue
+            if (best == null || newer(r.version, best.version)) best = r
+        }
+        best
     }.getOrNull()
 
     /** a > b for MAJOR.MINOR.PATCH[-pre] (a prerelease is older than its release). */
@@ -73,15 +109,24 @@ object Updater {
     fun parseSha256(text: String): String? =
         text.trim().split(Regex("\\s+")).firstOrNull()?.lowercase()?.takeIf { it.matches(Regex("[0-9a-f]{64}")) }
 
-    /** Latest release of the configured repository, or null. Blocking. */
-    fun latest(repo: String = BuildConfig.UPDATE_REPO): Release? {
-        val c = URL("https://api.github.com/repos/$repo/releases/latest").openConnection() as HttpURLConnection
+    /** Latest release of the configured repository for [channel], or null. Blocking. */
+    fun latest(channel: UpdateChannel = UpdateChannel.STABLE, repo: String = BuildConfig.UPDATE_REPO): Release? {
+        val endpoint = when (channel) {
+            UpdateChannel.STABLE -> "https://api.github.com/repos/$repo/releases/latest"
+            UpdateChannel.BETA -> "https://api.github.com/repos/$repo/releases?per_page=30"
+        }
+        val c = URL(endpoint).openConnection() as HttpURLConnection
         c.setRequestProperty("Accept", "application/vnd.github+json")
+        c.setRequestProperty("User-Agent", "NyaPassword-android/${BuildConfig.VERSION_NAME}")
         c.connectTimeout = 10_000
         c.readTimeout = 15_000
         try {
             if (c.responseCode != 200) return null
-            return parseRelease(c.inputStream.bufferedReader().readText())
+            val body = c.inputStream.bufferedReader().readText()
+            return when (channel) {
+                UpdateChannel.STABLE -> parseRelease(body, UpdateChannel.STABLE)
+                UpdateChannel.BETA -> parseReleases(body, UpdateChannel.BETA)
+            }
         } finally {
             c.disconnect()
         }
